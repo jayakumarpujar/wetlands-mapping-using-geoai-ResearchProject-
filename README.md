@@ -39,6 +39,30 @@ The experiment is organized into 5 phases:
 - **Tile size:** 256x256 pixels
 - **NAIP epochs:** 2015, 2017
 
+## Recent Changes (2026-07-23)
+
+The first WetMamba sweep (5 runs: full + 4 ablations) appeared to badly lose to the CNN
+baselines — test mIoU 0.066–0.167 vs DeepLabV3+'s 0.634 — but training logs showed val mIoU of
+0.44–0.58, i.e. training was healthy and **evaluation was broken**:
+
+- **Eval loaded zero weights.** `evaluate_tiles.py` loaded the checkpoint's
+  `{"model_state_dict": ..., "epoch": ...}` wrapper dict directly with `strict=False`, matching
+  no keys — every reported WetMamba test score was actually a random-init model. Fixed: unwrap
+  `model_state_dict`, load `strict=True`.
+- **Eval fed different inputs than training.** Truncating tiles to 9 bands and never passing
+  `depression_depth` silently disabled Depression-Aware Gating and dropped the depression band.
+  Eval now mirrors the training dataset's band handling exactly.
+- **Added per-band normalization**, an **identity-init input adapter** (previously random,
+  discarding Prithvi's pretrained spectral prior), **`img_size=256`** (was 224, mismatched the
+  256px tiles), a **real LR warmup + early stopping** (LR was decaying to ~0 by epoch 32/50 while
+  val mIoU had plateaued since ~epoch 13), and a **per-run SLURM array** so all 5 ablations
+  finish (2 previously died to the shared 48h walltime).
+- Details and full numbers: `research_paper/wetland_research.md` §8.5c and Decision Log
+  (2026-07-23 entries).
+- **Next**: re-evaluate existing checkpoints with the fix (should recover test mIoU to ≈ val
+  mIoU, no retrain needed), then resubmit the sweep with the training-side fixes for a clean
+  comparison against DeepLabV3+'s mIoU 0.634.
+
 ## Recent Changes (2026-06-24)
 
 Driven by the first geographic test run (western PPR, North Dakota):

@@ -367,6 +367,13 @@ Remaining paper tasks (manual execution):
 | 2026-06-24 | Fix evaluate_tiles class names | `evaluate_tiles.py` printed display names `{upland,emergent,forested,pond}` that did not match the trained schema `{Upland,Water,Emergent,Other}`; metrics were numerically correct but mislabeled. Now imports `COWARDIN_CLASSES` (single source of truth) so names cannot drift |
 | 2026-06-24 | 3 Cowardin classes (not 4) | 4-class test run showed "Other" (PFO+PSS) collapsed: IoU 0.097, 0.24% of pixels. PPR is treeless → forested/scrub wetlands near-absent and unlearnable. Dropped to Upland(0)/Water(1)/Emergent(2); PFO/PSS + unknown codes now map to `IGNORE_INDEX` |
 | 2026-06-24 | `IGNORE_INDEX=255` sentinel | Weak-label rasters are uint8, so the PyTorch convention -100 can't be stored. Use uint8-safe 255 as both the raster ignore value and the trainer `ignore_index`; geoai masks it from loss and class-weight computation. Eval drops pixels outside `[0, num_classes)` |
+| 2026-07-23 | Fix `evaluate_tiles.py` WetMamba checkpoint loading | Training saves `{"model_state_dict": ..., "epoch": ..., **metrics}`; eval loaded that wrapper dict directly with `strict=False`, matching zero keys and silently scoring a random-init model. Now unwraps `model_state_dict` and loads `strict=True` so any future mismatch fails loudly instead of silently |
+| 2026-07-23 | WetMamba eval mirrors training input exactly | Eval truncated tiles to 9 bands and never passed `depression_depth`, silently disabling DAG (`use_dag and depression_depth is not None`) and skipping the last (depression) band entirely. Eval `TileDataset` now has a `wetmamba_mode` that splits off the last band as depression depth exactly like `WetlandTileDataset._load_tile`, and the eval loop passes it to `model(x, depression_depth=dep)` |
+| 2026-07-23 | Per-band z-score normalization (train + eval) | No normalization existed anywhere; Prithvi-EO-2.0 was pretrained on normalized HLS reflectance and was receiving raw NAIP DNs (0-255), indices (−1..1), and DEM in meters. Added `research_paper/band_norm.py` (per-tile, per-band z-score, depression depth excluded since DAG gates on absolute depth) used identically by `WetlandTileDataset` and eval `TileDataset` |
+| 2026-07-23 | `img_size=256` for Prithvi (was 224) | `PrithviViT` was hardcoded to `img_size=224` (196 patches) while tiles are 256×256 (256 patches) — a positional-embedding size mismatch. `WetMamba`/`PrithviEncoder` now take `img_size` explicitly (default 256); `evaluate_tiles.py` infers the trained img_size from the checkpoint's `pos_embed` shape so old and new checkpoints both load correctly |
+| 2026-07-23 | Identity-init input adapter | The 9→6 band `input_adapter` Conv2d feeding the frozen Prithvi patch embed was randomly initialized, discarding the pretrained spectral prior at init. Now identity-maps NAIP R/G/B/NIR into Prithvi's Blue/Green/Red/NIR slots, near-zero elsewhere |
+| 2026-07-23 | Real LR warmup + early stopping | Training logs showed lr decayed to ~1.86e-6 by epoch 32/50 (cosine `T_max` consumed most of the run) while val mIoU plateaued from ~epoch 13 onward — wasting ~40% of the 13h/run walltime. Added `LinearLR→CosineAnnealingLR` via `SequentialLR` for a real warmup, and early stopping (patience 10 epochs, min_delta 0.002 on val mIoU) so runs stop once they plateau |
+| 2026-07-23 | Per-run SLURM array for WetMamba sweep | 5 runs (full + 4 ablations) at ~13h/run did not fit one 48h job; `wetmamba_no_mamba` was killed mid-epoch and `wetmamba_no_pretrained` never started. `wetmamba_sweep.sh` is now a `--array=0-4` job, one run per task, plus `run_experiment_sweep.py --run-id` to select a single run and merge (not overwrite) `sweep_summary.json` across parallel/partial runs |
 | 2026-06-24 | South Dakota as future work | Plan a 2nd-state example (ND↔SD transfer + combined ND+SD) to strengthen the generalization claim; same biome and pipeline apply (§8.7) |
 
 ---
@@ -743,6 +750,62 @@ Fixed: ResNet-50 encoder, lr=3×10⁻⁴, 100 epochs, batch=32, 5,017 test tiles
 - **Water IoU 0.55** is limited by the 58% 2017 NAIP coverage creating temporal band gaps.
 - **WetMamba target**: must exceed mIoU **0.634** / Emergent IoU **0.481** to claim a
   contribution over strong CNN baselines.
+
+### 8.5c WetMamba Sweep — Eval Bug Found and Fixed (2026-07-23)
+
+First WetMamba sweep (5 runs: full + 4 ablations, `slurm/wetmamba_sweep.sh`, 2026-07-13→07-23)
+appeared to badly lose to the CNN baselines:
+
+| Run | Val mIoU (during training) | **Test mIoU (as reported)** |
+|---|---|---|
+| wetmamba_full | 0.573 (best 0.579) | **0.066** |
+| wetmamba_no_temporal | 0.559 | 0.167 |
+| wetmamba_no_dag | 0.438 | 0.072 |
+| wetmamba_no_mamba | killed mid-run (walltime) | — |
+| wetmamba_no_pretrained | never started (walltime) | — |
+
+The val→test collapse (0.57 → 0.07) was **not a generalization gap — it was two eval bugs**:
+
+1. `evaluate_tiles.py` loaded the checkpoint's `{"model_state_dict": ..., "epoch": ...}` wrapper
+   dict directly with `model.load_state_dict(state_dict, strict=False)`. `strict=False` silently
+   matched **zero keys**, so every reported test metric was scored on a randomly-initialized model.
+2. Eval fed a 9-band-truncated tile with no `depression_depth` tensor, which silently (a) disabled
+   Depression-Aware Gating (`use_dag and depression_depth is not None` short-circuits to `False`),
+   and (b) dropped the depression band from the input entirely — a different input distribution
+   than training ever saw.
+
+Both fixed 2026-07-23 (see Decision Log). **Re-evaluating the existing `best_model.pt`
+checkpoints with the fix (no retrain) is the cheap validation step** and should recover test
+mIoU to ≈ the val mIoU already logged during training (~0.57 for `wetmamba_full`).
+
+**Secondary finding — Temporal SSM fusion never actually ran.** Training tiles are 10 bands
+(9 composite + 1 depression), so `WetMamba._parse_epochs` sees a single 9-band epoch and returns
+`[x]` — temporal fusion is skipped whenever `len(epoch_inputs) == 1` regardless of `use_temporal`.
+The `wetmamba_no_temporal` ablation result is therefore **not evidence for or against temporal
+fusion** — it differs from `wetmamba_full` only in `use_temporal=False` flowing through unused
+code paths (LoRA seed variance, effectively). True multi-epoch tiles (2015+2017 stacked without
+collapsing to shared 9-band composite) would be needed to test this component; the paper should
+not claim a temporal-fusion contribution until that ablation is re-run on genuinely multi-epoch
+input.
+
+**DAG appears to be the strongest real contribution** (full 0.573 vs no_dag 0.438, a genuine
++0.135 mIoU delta under identical single-epoch input) but this needs re-confirmation once the
+eval fix and normalization/scheduler changes are applied to a fresh training run — the current
+numbers were all produced without input normalization, with a random-init input adapter, and
+with `img_size=224` vs 256-pixel tiles (all now fixed, see Decision Log).
+
+**Also fixed in the same pass** (training-side, not yet re-validated against a full run):
+per-band z-score normalization (previously absent for a reflectance-pretrained encoder),
+identity-init input adapter (previously random, discarding Prithvi's pretrained spectral prior),
+`img_size=256` (previously 224, a positional-embedding mismatch), a real LR warmup + early
+stopping (previous run's LR decayed to ~1.86e-6 by epoch 32/50 while val mIoU had already
+plateaued at ~epoch 13), and a per-run SLURM array so all 5 ablations complete within their
+individual walltime instead of sharing one 48h job.
+
+**Next steps**: (1) re-evaluate existing checkpoints with the fix — cheap, no GPU-hours beyond
+inference; (2) resubmit the sweep with training-side fixes for a clean full+ablation comparison;
+(3) complete `wetmamba_no_mamba` / `wetmamba_no_pretrained`, which never finished; (4) target to
+beat is DeepLabV3+ test mIoU **0.634** (§8.5b).
 
 ### 8.6 Limitations
 
