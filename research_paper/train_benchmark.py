@@ -95,6 +95,9 @@ class TrainConfig:
     warmup_epochs: int = 10
     lora_rank: int = 16
     num_workers: int = 4
+    normalize: bool = True
+    early_stop_patience: int = 10
+    early_stop_min_delta: float = 0.002
 
     # Data
     data_dir: str = ""
@@ -231,11 +234,13 @@ class WetlandTileDataset(Dataset):
         input_channels: int = 7,
         n_epochs: int = 2,
         val_fraction: float = 0.2,
+        normalize: bool = True,
     ) -> None:
         self.tile_size = tile_size
         self.input_channels = input_channels
         self.n_epochs = n_epochs
         self.split = split
+        self.normalize = normalize
 
         data_path = Path(data_dir)
 
@@ -309,6 +314,10 @@ class WetlandTileDataset(Dataset):
         # Last band = depression depth → separate for DAG module
         depression = composite[-1:, :, :]  # (1, H, W)
         composite = composite[:-1, :, :]    # (C_total-1, H, W)
+
+        if self.normalize:
+            from research_paper.band_norm import normalize_composite
+            composite = normalize_composite(composite)
 
         return {
             "composite": torch.from_numpy(composite),
@@ -448,10 +457,19 @@ def build_scheduler(
 ) -> torch.optim.lr_scheduler._LRScheduler:
     """Build learning rate scheduler with warmup."""
     if config.scheduler == "cosine":
-        return torch.optim.lr_scheduler.CosineAnnealingLR(
+        warmup = max(config.warmup_epochs, 0)
+        cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer,
-            T_max=config.epochs - config.warmup_epochs,
+            T_max=max(config.epochs - warmup, 1),
             eta_min=config.lr * 0.01,
+        )
+        if warmup == 0:
+            return cosine
+        linear = torch.optim.lr_scheduler.LinearLR(
+            optimizer, start_factor=0.01, end_factor=1.0, total_iters=warmup,
+        )
+        return torch.optim.lr_scheduler.SequentialLR(
+            optimizer, schedulers=[linear, cosine], milestones=[warmup],
         )
     return torch.optim.lr_scheduler.StepLR(optimizer, step_size=30, gamma=0.1)
 
@@ -564,10 +582,12 @@ def train(config: TrainConfig) -> Dict[str, Any]:
     train_dataset = WetlandTileDataset(
         config.data_dir, "train", config.tile_size,
         config.input_channels, config.n_epochs_temporal,
+        normalize=config.normalize,
     )
     val_dataset = WetlandTileDataset(
         config.data_dir, "val", config.tile_size,
         config.input_channels, config.n_epochs_temporal,
+        normalize=config.normalize,
     )
 
     train_loader = DataLoader(
@@ -601,6 +621,9 @@ def train(config: TrainConfig) -> Dict[str, Any]:
 
     # Training loop
     best_miou = 0.0
+    best_epoch = -1
+    epochs_since_improve = 0
+    stopped_epoch = None
     for epoch in range(config.epochs):
         train_loss = train_one_epoch(
             model, train_loader, criterion, optimizer,
@@ -626,9 +649,14 @@ def train(config: TrainConfig) -> Dict[str, Any]:
             val_metrics["mean_iou"], val_metrics["overall_accuracy"],
         )
 
-        # Save best model
+        # Save best model + early-stopping bookkeeping
+        if val_metrics["mean_iou"] > best_miou + config.early_stop_min_delta:
+            epochs_since_improve = 0
+        else:
+            epochs_since_improve += 1
         if val_metrics["mean_iou"] > best_miou:
             best_miou = val_metrics["mean_iou"]
+            best_epoch = epoch
             torch.save(
                 {"model_state_dict": model.state_dict(), "epoch": epoch, **val_metrics},
                 output_dir / "best_model.pt",
@@ -641,9 +669,24 @@ def train(config: TrainConfig) -> Dict[str, Any]:
                 output_dir / f"checkpoint_ep{epoch}.pt",
             )
 
+        if (
+            config.early_stop_patience > 0
+            and epochs_since_improve >= config.early_stop_patience
+        ):
+            stopped_epoch = epoch
+            logger.info(
+                "Early stopping at epoch %d (no val_mIoU gain > %.4f for %d epochs; "
+                "best %.4f @ epoch %d)",
+                epoch, config.early_stop_min_delta, config.early_stop_patience,
+                best_miou, best_epoch,
+            )
+            break
+
     # Final results
     final_metrics = validate(model, val_loader, criterion, config)
     final_metrics["best_miou"] = best_miou
+    final_metrics["best_epoch"] = best_epoch
+    final_metrics["stopped_epoch"] = stopped_epoch
 
     with open(output_dir / "final_results.json", "w") as f:
         json.dump(final_metrics, f, indent=2)

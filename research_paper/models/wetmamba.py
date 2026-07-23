@@ -72,11 +72,13 @@ class PrithviEncoder(nn.Module):
         lora_rank: int = 8,
         feature_channels: Optional[List[int]] = None,
         allow_proxy: bool = True,
+        img_size: int = 256,
     ) -> None:
         super().__init__()
         self.model_name = model_name
         self.feature_channels = feature_channels or self.DEFAULT_CHANNELS
         self.input_channels = input_channels
+        self.img_size = img_size
         self._use_pretrained = use_pretrained
         self._use_lora = use_lora
         self._lora_rank = lora_rank
@@ -164,7 +166,7 @@ class PrithviEncoder(nn.Module):
         # Prithvi-EO-2.0-300M: ViT-L (embed_dim=1024, depth=24, heads=16)
         # num_frames=1: we feed a single composite (no temporal stack at encoder level)
         self.prithvi = PrithviViT(
-            img_size=224,
+            img_size=self.img_size,
             num_frames=1,
             patch_size=[1, 16, 16],
             in_chans=self.PRITHVI_IN_CHANS,
@@ -211,6 +213,7 @@ class PrithviEncoder(nn.Module):
             self.input_channels, self.PRITHVI_IN_CHANS,
             kernel_size=1, bias=False,
         )
+        self._init_input_adapter()
 
         # extract_layers already set in _init_prithvi (needed before hook registration)
 
@@ -243,6 +246,23 @@ class PrithviEncoder(nn.Module):
                     param.requires_grad = False
 
         self._prithvi_loaded = True
+
+    def _init_input_adapter(self) -> None:
+        """Route NAIP bands into Prithvi's pretrained HLS band slots.
+
+        Per-epoch composite order is [R, G, B, NIR, NDVI, NDWI, shared...];
+        Prithvi's patch embed expects [Blue, Green, Red, NIR, SWIR1, SWIR2].
+        Identity-mapping the four shared bands preserves the pretrained
+        spectral prior at init; the remaining connections start near zero
+        and are learned.
+        """
+        with torch.no_grad():
+            w = self.input_adapter.weight  # (6, input_channels, 1, 1)
+            w.normal_(0.0, 0.01)
+            band_map = {0: 2, 1: 1, 2: 0, 3: 3}  # prithvi_out ← composite_in
+            for out_idx, in_idx in band_map.items():
+                if in_idx < w.shape[1]:
+                    w[out_idx, in_idx, 0, 0] = 1.0
 
     def _apply_lora(self) -> None:
         """Apply LoRA adapters to Prithvi attention layers."""
@@ -381,6 +401,7 @@ class WetMamba(nn.Module):
         n_epochs_max: int = 6,
         d_state: int = 16,
         allow_proxy: bool = True,
+        img_size: int = 256,
     ) -> None:
         super().__init__()
         self.num_classes = num_classes
@@ -399,6 +420,7 @@ class WetMamba(nn.Module):
             lora_rank=lora_rank,
             feature_channels=enc_ch,
             allow_proxy=allow_proxy,
+            img_size=img_size,
         )
 
         # Temporal SSM fusion at each encoder scale

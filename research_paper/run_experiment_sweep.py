@@ -144,6 +144,9 @@ FIXED_HPARAMS = {
     "ufl_delta": 0.6,
     "collapse_check_epoch": 10,
     "collapse_miou_threshold": 0.10,
+    "normalize": True,
+    "early_stop_patience": 10,
+    "early_stop_min_delta": 0.002,
 }
 
 
@@ -295,14 +298,6 @@ def train_wetmamba(
     from research_paper.train_benchmark import TrainConfig, train as bm_train
 
     model_dir = output_dir / "models" / run.run_id
-    best_model = model_dir / "best_model.pt"
-
-    if best_model.exists():
-        log.info("  SKIP (already trained): %s", best_model)
-        return {"model_path": str(best_model), "skipped": True}
-
-    log.info("  Training WetMamba [%s] ...", run.run_id)
-    t0 = time.time()
 
     config = TrainConfig(
         model_name="wetmamba",
@@ -327,7 +322,18 @@ def train_wetmamba(
         num_workers=num_workers,
         data_dir=str(train_tiles),
         output_dir=str(model_dir),
+        normalize=FIXED_HPARAMS["normalize"],
+        early_stop_patience=FIXED_HPARAMS["early_stop_patience"],
+        early_stop_min_delta=FIXED_HPARAMS["early_stop_min_delta"],
     )
+
+    best_model = model_dir / config.experiment_name() / "best_model.pt"
+    if best_model.exists():
+        log.info("  SKIP (already trained): %s", best_model)
+        return {"model_path": str(best_model), "skipped": True}
+
+    log.info("  Training WetMamba [%s] ...", run.run_id)
+    t0 = time.time()
 
     result = bm_train(config)
     elapsed = time.time() - t0
@@ -368,6 +374,9 @@ def evaluate_wetmamba(
         num_classes=FIXED_HPARAMS["num_classes"],
         batch_size=8,
         num_workers=num_workers,
+        normalize=FIXED_HPARAMS["normalize"],
+        ablation=run.ablation,
+        lora_rank=FIXED_HPARAMS["lora_rank"],
     )
 
 
@@ -380,6 +389,21 @@ def _build_summary(
     output_dir: Path,
 ) -> None:
     summary_path = output_dir / "sweep_summary.json"
+
+    # Merge with any existing summary so parallel/partial runs (SLURM array,
+    # --run-id, wetmamba-only) don't clobber other runs' rows.
+    merged: Dict[str, Dict[str, Any]] = {}
+    if summary_path.exists():
+        try:
+            with open(summary_path) as f:
+                for r in json.load(f):
+                    merged[r["run_id"]] = r
+        except (json.JSONDecodeError, KeyError, TypeError):
+            log.warning("Existing summary unreadable, overwriting: %s", summary_path)
+    for r in all_results:
+        merged[r["run_id"]] = r
+    all_results = list(merged.values())
+
     with open(summary_path, "w") as f:
         json.dump(all_results, f, indent=2)
     log.info("Summary JSON: %s", summary_path)
@@ -472,6 +496,10 @@ def main() -> None:
         help="Run CNN baseline runs only (skip WetMamba runs).",
     )
     parser.add_argument(
+        "--run-id", default=None, metavar="RUN_ID",
+        help="Run only this run_id (e.g. wetmamba_full). For SLURM array jobs.",
+    )
+    parser.add_argument(
         "--epochs", type=int, default=None,
         help="Override num_epochs in FIXED_HPARAMS (e.g. 60 for ablations).",
     )
@@ -515,6 +543,13 @@ def main() -> None:
     cnn_runs = [] if args.wetmamba_only else _build_cnn_runs()
     wm_runs = [] if args.cnn_only else _build_wetmamba_runs()
     runs = cnn_runs + wm_runs
+    if args.run_id is not None:
+        runs = [r for r in runs if r.run_id == args.run_id]
+        if not runs:
+            log.error("Unknown --run-id %s", args.run_id)
+            sys.exit(1)
+        cnn_runs = [r for r in runs if r.architecture != "wetmamba"]
+        wm_runs = [r for r in runs if r.architecture == "wetmamba"]
     log.info("=" * 70)
     log.info("EXPERIMENT SWEEP: %d runs (%d CNN + %d WetMamba)",
              len(runs), len(cnn_runs), len(wm_runs))
@@ -572,10 +607,18 @@ def main() -> None:
                 all_results.append(result_entry)
                 continue
         else:
-            # WetMamba saves best_model.pt; CNN saves best_model.pth
-            suffix = ".pt" if is_wetmamba else ".pth"
-            candidate = output_dir / "models" / run.run_id / f"best_model{suffix}"
-            if candidate.exists():
+            # WetMamba saves <run_id>/<experiment_name>/best_model.pt;
+            # CNN saves <run_id>/best_model.pth directly.
+            if is_wetmamba:
+                candidates = sorted(
+                    (output_dir / "models" / run.run_id).glob("*/best_model.pt")
+                )
+                candidate = candidates[0] if candidates else None
+            else:
+                candidate = output_dir / "models" / run.run_id / "best_model.pth"
+                if not candidate.exists():
+                    candidate = None
+            if candidate is not None:
                 model_path = str(candidate)
             else:
                 log.warning("  No model found for %s, skipping eval.", run.run_id)

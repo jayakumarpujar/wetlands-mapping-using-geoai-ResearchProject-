@@ -4,10 +4,22 @@
 #SBATCH --gres=gpu:1
 #SBATCH --mem=64G
 #SBATCH --cpus-per-task=8
-#SBATCH --time=48:00:00
-#SBATCH --output=/home/john_lab/shared/Jay/logs/wetmamba_sweep_%j.log
-#SBATCH --error=/home/john_lab/shared/Jay/logs/wetmamba_sweep_%j.err
+#SBATCH --time=24:00:00
+#SBATCH --array=0-4
+#SBATCH --output=/home/john_lab/shared/Jay/logs/wetmamba_sweep_%A_%a.log
+#SBATCH --error=/home/john_lab/shared/Jay/logs/wetmamba_sweep_%A_%a.err
 #SBATCH --mail-type=BEGIN,END,FAIL
+
+# One WetMamba run per array task — 5 runs no longer share one 48h walltime
+# (previous sweep lost no_mamba/no_pretrained to the walltime limit).
+RUN_IDS=(
+    wetmamba_full
+    wetmamba_no_dag
+    wetmamba_no_temporal
+    wetmamba_no_mamba
+    wetmamba_no_pretrained
+)
+RUN_ID=${RUN_IDS[$SLURM_ARRAY_TASK_ID]}
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 REPO=/home/john_lab/shared/Jay/wetlands-mapping-with-geoai
@@ -23,9 +35,13 @@ export PYTHONUNBUFFERED=1
 
 mkdir -p /home/john_lab/shared/Jay/logs
 
-# ── Pull latest code ──────────────────────────────────────────────────────────
+# ── Pull latest code (array task 0 only, others wait briefly) ─────────────────
 cd $REPO
-git pull --ff-only
+if [ "$SLURM_ARRAY_TASK_ID" -eq 0 ]; then
+    git pull --ff-only
+else
+    sleep 30
+fi
 
 # ── Verify Prithvi cache exists ───────────────────────────────────────────────
 if [ ! -d "$HF_CACHE/models--ibm-nasa-geospatial--Prithvi-EO-2.0-300M" ]; then
@@ -36,23 +52,23 @@ if [ ! -d "$HF_CACHE/models--ibm-nasa-geospatial--Prithvi-EO-2.0-300M" ]; then
 fi
 
 echo "================================================================"
-echo "WetMamba Sweep — Job $SLURM_JOB_ID"
+echo "WetMamba Sweep — Job $SLURM_JOB_ID  Array task $SLURM_ARRAY_TASK_ID → $RUN_ID"
 echo "Node: $(hostname)  GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader)"
 echo "Repo: $REPO"
 echo "Data: $DATA"
 echo "Output: $SWEEP_OUT"
 echo "================================================================"
 
-# ── Run sweep (WetMamba only — CNN runs already done, auto-skipped) ───────────
 python research_paper/run_experiment_sweep.py \
     --train-tiles $DATA/tiles \
     --test-tiles  $TEST/tiles \
     --output-root $SWEEP_OUT \
     --wetmamba-only \
-    --num-workers 4 \
+    --run-id $RUN_ID \
+    --num-workers 1 \
     -v
 
 echo "================================================================"
-echo "Sweep finished — exit code $?"
+echo "Run $RUN_ID finished — exit code $?"
 echo "Results: $SWEEP_OUT/sweep_summary.json"
 echo "================================================================"

@@ -29,16 +29,32 @@ import rasterio
 # Single source of truth for the class schema (kept in sync with wetland.py).
 try:
     from research_paper.wetland import COWARDIN_CLASSES, IGNORE_INDEX
+    from research_paper.band_norm import normalize_composite
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from wetland import COWARDIN_CLASSES, IGNORE_INDEX
+    from band_norm import normalize_composite
 
 
 class TileDataset(Dataset):
-    """Loads image/label tile pairs from the pipeline's tiles directory."""
+    """Loads image/label tile pairs from the pipeline's tiles directory.
 
-    def __init__(self, tiles_dir: Path, in_channels: int = 10):
+    In ``wetmamba_mode`` the tile is loaded exactly like the training
+    dataset (WetlandTileDataset._load_tile): the full composite is kept
+    and the LAST band is split off as depression depth for the DAG module.
+    Otherwise the image is truncated/padded to ``in_channels`` (CNN path).
+    """
+
+    def __init__(
+        self,
+        tiles_dir: Path,
+        in_channels: int = 10,
+        wetmamba_mode: bool = False,
+        normalize: bool = False,
+    ):
         self.in_channels = in_channels
+        self.wetmamba_mode = wetmamba_mode
+        self.normalize = normalize
         self.image_dir = tiles_dir / "images"
         self.label_dir = tiles_dir / "labels"
 
@@ -61,14 +77,25 @@ class TileDataset(Dataset):
         with rasterio.open(self.image_files[idx]) as src:
             image = src.read().astype(np.float32)
 
-        if image.shape[0] > self.in_channels:
-            image = image[: self.in_channels]
-        elif image.shape[0] < self.in_channels:
-            pad = np.zeros(
-                (self.in_channels - image.shape[0], image.shape[1], image.shape[2]),
-                dtype=np.float32,
+        if self.wetmamba_mode:
+            # Mirror WetlandTileDataset._load_tile: last band = depression
+            # depth (fed to DAG separately), rest stays as the composite.
+            depression = image[-1:, :, :]
+            image = image[:-1, :, :]
+            if self.normalize:
+                image = normalize_composite(image)
+        else:
+            depression = np.zeros(
+                (1, image.shape[1], image.shape[2]), dtype=np.float32
             )
-            image = np.concatenate([image, pad], axis=0)
+            if image.shape[0] > self.in_channels:
+                image = image[: self.in_channels]
+            elif image.shape[0] < self.in_channels:
+                pad = np.zeros(
+                    (self.in_channels - image.shape[0], image.shape[1], image.shape[2]),
+                    dtype=np.float32,
+                )
+                image = np.concatenate([image, pad], axis=0)
 
         label = np.full(
             (image.shape[1], image.shape[2]), -1, dtype=np.int64
@@ -77,7 +104,11 @@ class TileDataset(Dataset):
             with rasterio.open(self.label_files[idx]) as src:
                 label = src.read(1).astype(np.int64)
 
-        return torch.from_numpy(image), torch.from_numpy(label)
+        return (
+            torch.from_numpy(image),
+            torch.from_numpy(depression),
+            torch.from_numpy(label),
+        )
 
 
 def evaluate(
@@ -90,6 +121,9 @@ def evaluate(
     num_classes: int = 3,
     batch_size: int = 32,
     num_workers: int = 1,
+    normalize: bool = False,
+    ablation: str | None = None,
+    lora_rank: int = 8,
 ) -> dict:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}", flush=True)
@@ -101,12 +135,32 @@ def evaluate(
         if str(_repo) not in _sys.path:
             _sys.path.insert(0, str(_repo))
         from research_paper.models.wetmamba import WetMamba
+        from research_paper.train_benchmark import ABLATION_VARIANTS
+
+        ckpt = torch.load(model_path, map_location=device, weights_only=False)
+        # Training saves {"model_state_dict": ..., "epoch": ..., metrics...};
+        # bare state dicts (older runs) are supported too.
+        state_dict = ckpt.get("model_state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+
+        # Infer the Prithvi img_size the checkpoint was trained with from its
+        # positional-embedding shape, so pos_embed keys load under strict=True.
+        img_size = 256
+        pos_embed = state_dict.get("encoder.prithvi.pos_embed")
+        if pos_embed is not None:
+            n_patches = pos_embed.shape[1] - 1  # minus CLS token
+            img_size = int(round(n_patches ** 0.5)) * 16
+
+        # Ablation runs drop modules (DAG/temporal/...) — the eval model
+        # must be built identically or strict loading fails.
+        model_kwargs = dict(ABLATION_VARIANTS.get(ablation, {})) if ablation else {}
         model = WetMamba(
             input_channels=in_channels,
             num_classes=num_classes,
+            img_size=img_size,
+            lora_rank=lora_rank,
+            **model_kwargs,
         )
-        state_dict = torch.load(model_path, map_location=device, weights_only=False)
-        model.load_state_dict(state_dict, strict=False)
+        model.load_state_dict(state_dict, strict=True)
     else:
         model = smp.create_model(
             architecture,
@@ -120,7 +174,12 @@ def evaluate(
     model.to(device)
     model.eval()
 
-    dataset = TileDataset(Path(tiles_dir), in_channels=in_channels)
+    dataset = TileDataset(
+        Path(tiles_dir),
+        in_channels=in_channels,
+        wetmamba_mode=(architecture == "wetmamba"),
+        normalize=normalize,
+    )
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
@@ -139,9 +198,13 @@ def evaluate(
     t0 = time.time()
 
     with torch.no_grad():
-        for batch_i, (images, labels) in enumerate(loader):
+        for batch_i, (images, depressions, labels) in enumerate(loader):
             images = images.to(device)
-            logits = model(images)
+            if architecture == "wetmamba":
+                depressions = depressions.to(device)
+                logits = model(images, depression_depth=depressions)
+            else:
+                logits = model(images)
             preds = logits.argmax(dim=1).cpu()
 
             # Drop ignored pixels: negatives, the IGNORE_INDEX (255) sentinel,
@@ -234,6 +297,15 @@ if __name__ == "__main__":
     parser.add_argument("--num-classes", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=1)
+    parser.add_argument(
+        "--normalize", action="store_true",
+        help="Per-band z-score composite (must match training; wetmamba only).",
+    )
+    parser.add_argument(
+        "--ablation", default=None,
+        help="WetMamba ablation the checkpoint was trained with (e.g. no_dag).",
+    )
+    parser.add_argument("--lora-rank", type=int, default=8)
     args = parser.parse_args()
 
     evaluate(
@@ -246,4 +318,7 @@ if __name__ == "__main__":
         num_classes=args.num_classes,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
+        normalize=args.normalize,
+        ablation=args.ablation,
+        lora_rank=args.lora_rank,
     )
