@@ -208,11 +208,14 @@ boundary delineation for small wetlands. Same ResNet-50 encoder.
 - **Encoder**: Prithvi-EO-2.0-300M geospatial foundation model (ViT), LoRA-fine-tuned
   (rank 8), multi-scale features at layers [3, 6, 9, 12].
 - **Decoder**: Mamba selective state-space (SSM) blocks — O(n) bi-directional scan.
-- **Temporal SSM fusion**: per-scale fusion of the 2015/2017 epochs to model phenology.
 - **Depression-Aware Gating (DAG)**: a soft, learnable gate driven by LiDAR depression
   depth — operationalizes Wu 2019's depression prior *inside* the network.
 - Additional baselines isolate each idea: Prithvi-linear (FM, no Mamba), UNetMamba
   (Mamba, no FM), SegFormer, Swin-UNet.
+- *Temporal SSM fusion* was part of the original design (per-scale fusion of the 2015/2017
+  epochs) but is **not part of the claimed contribution**: training tiles are single-epoch
+  9-band composites, so the fusion module never executes regardless of `use_temporal`
+  (see §8.5c). Revisit only if true multi-epoch tiles are exported in future work.
 
 **Loss**: `unified_focal` — λ=0.5 blend of focal cross-entropy + focal Tversky
 (γ=0.75, δ=0.6), functionally similar to a CE+Dice combo but tuned for severe imbalance.
@@ -316,10 +319,18 @@ Functions implemented in `research_paper/wetland.py`:
 **Tests:** 44 tests in `tests/test_wetland_phase5.py` — constants (PPR_STUDY_AREA, EXPERIMENT_DEFAULTS), config building (signature, validation including unknown override key detection, integration), results formatting (signature, validation, integration with Cowardin class names), results saving (JSON creation, parent dirs, config inclusion), module exports. All passing.
 
 Remaining paper tasks (manual execution):
-- [ ] Regenerate ND weak labels under the 3-class schema (PFO/PSS → ignore_index=255)
-- [ ] Run full pipeline on PPR study area (2015 + 2017 epochs)
-- [ ] Train U-Net++/DeepLabV3+ baselines **and WetMamba** on one fixed split; compare
-- [ ] WetMamba ablations: −DAG, −temporal-SSM, −Mamba, −Prithvi (isolate each contribution)
+- [x] Regenerate ND weak labels under the 3-class schema (PFO/PSS → ignore_index=255)
+- [x] Run full pipeline on PPR study area (2015 + 2017 epochs)
+- [x] Train U-Net++/DeepLabV3+ baselines on one fixed split; compare (§8.5b — best: DeepLabV3+
+      unified_focal_weighted, test mIoU 0.634)
+- [ ] Train WetMamba with the fixed pipeline (normalization, adapter init, img_size=256,
+      warmup, early stopping — committed but not yet run cluster-side end to end) and beat
+      0.634 test mIoU (current best trustworthy reading: val mIoU 0.572, pre-fix code — see
+      §8.5c and the research plan for next architecture levers if the fix alone isn't enough)
+- [ ] WetMamba ablations: −DAG (done, +0.135 mIoU signal), −Mamba, −Prithvi (isolate each
+      contribution; re-run under the fixed pipeline — these never finished under the old
+      shared-walltime sweep). Temporal-SSM ablation dropped — see §4.4 (fusion never executes
+      on single-epoch tiles, not part of the claimed contribution).
 - [ ] Generate accuracy tables (OA, IoU, F1 per class), mean±std over ≥3 seeds
 - [ ] Create comparison figures (our method vs Wu 2019 vs NWI)
 - [ ] Resolution-necessity figure: degrade NAIP to 10m, show sub-hectare wetlands vanish

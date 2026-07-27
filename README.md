@@ -32,7 +32,7 @@ The experiment is organized into 5 phases:
 ## Technical Details
 
 - **Input:** 10-channel composite (4 NAIP bands + NDVI + NDWI per epoch + elevation + depression depth)
-- **Architectures:** U-Net++ and DeepLabV3+ baselines via [segmentation-models-pytorch](https://github.com/qubvel-org/segmentation_models.pytorch), plus **WetMamba** (Prithvi-EO-2.0-300M encoder + Mamba SSM decoder + Depression-Aware Gating + temporal SSM fusion) and isolating baselines (Prithvi-linear, UNetMamba, SegFormer, Swin-UNet) in `research_paper/models/`
+- **Architectures:** U-Net++ and DeepLabV3+ baselines via [segmentation-models-pytorch](https://github.com/qubvel-org/segmentation_models.pytorch), plus **WetMamba** (Prithvi-EO-2.0-300M encoder + Mamba SSM decoder + Depression-Aware Gating) and isolating baselines (Prithvi-linear, UNetMamba, SegFormer, Swin-UNet) in `research_paper/models/`. A temporal-SSM-fusion module exists in code but is not part of the claimed contribution — it never executes on the current single-epoch tile composites (see `wetland_research.md` §4.4/§8.5c).
 - **Encoder:** ResNet-50 (ImageNet pretrained) for SMP baselines; Prithvi-EO foundation model (LoRA-tuned) for WetMamba
 - **Loss:** `unified_focal` (focal CE + focal Tversky blend) with inverse-frequency class weights and a collapse-guard auto-fallback
 - **Classes:** Upland (0), Water (1), Emergent (2). Forested/Scrub-Shrub (PFO/PSS) and unrecognized NWI codes are masked via `IGNORE_INDEX = 255` (excluded from loss and metrics) — they are near-absent in treeless PPR and were unlearnable under the prior 4-class schema (IoU 0.097)
