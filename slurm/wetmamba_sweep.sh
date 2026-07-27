@@ -10,14 +10,16 @@
 #SBATCH --error=/home/john_lab/shared/Jay/logs/wetmamba_sweep_%A_%a.err
 #SBATCH --mail-type=BEGIN,END,FAIL
 
-# One WetMamba run per array task — 5 runs no longer share one 48h walltime
-# (previous sweep lost no_mamba/no_pretrained to the walltime limit).
+# One WetMamba run per array task — 5 runs no longer share one 48h walltime.
+# no_temporal/no_mamba dropped (no-ops — see run_experiment_sweep.py note);
+# replaced with no_detail_branch and full_finetune, the two real open
+# architecture questions right now.
 RUN_IDS=(
     wetmamba_full
     wetmamba_no_dag
-    wetmamba_no_temporal
-    wetmamba_no_mamba
+    wetmamba_no_detail_branch
     wetmamba_no_pretrained
+    wetmamba_full_finetune
 )
 RUN_ID=${RUN_IDS[$SLURM_ARRAY_TASK_ID]}
 

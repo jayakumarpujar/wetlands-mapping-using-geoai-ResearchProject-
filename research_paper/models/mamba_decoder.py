@@ -243,6 +243,40 @@ class MambaDecoderBlock(nn.Module):
         return x_seq.transpose(1, 2).reshape(B, C, H, W)
 
 
+class DetailBranch(nn.Module):
+    """Lightweight CNN stem producing genuine fine-resolution features.
+
+    A ViT patch embedding (patch_size=16) caps the encoder's finest feature
+    map at H/16 — for a 256px tile that's just 16x16, i.e. one "pixel" per
+    16m of ground at 1m input resolution. WetMamba's decoder previously
+    upsampled straight from that H/16 grid to full resolution with a single
+    blind bilinear interpolation (16x), discarding all sub-16m spatial
+    structure the segmentation head could ever have learned from. This
+    branch runs directly on the raw (normalized) input and gives the
+    decoder a real H/4 feature map to fuse in as one more stage, cutting
+    the final blind upsample down to 4x — the same order of magnitude
+    CNN segmentation decoders (e.g. DeepLabV3+) operate at.
+
+    Args:
+        in_channels: Input composite channels.
+        out_channels: Output feature channels at H/4. Defaults to 32.
+    """
+
+    def __init__(self, in_channels: int, out_channels: int = 32) -> None:
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.stem(x)
+
+
 class MambaDecoder(nn.Module):
     """Full Mamba SSM decoder with multi-scale skip connections.
 
@@ -256,6 +290,10 @@ class MambaDecoder(nn.Module):
             Defaults to [256, 128, 64, 32].
         d_state: SSM state dimension. Defaults to 16.
         n_ssm_blocks: SSM blocks per decoder stage. Defaults to 2.
+        detail_channels: If set, adds one final decoder stage that fuses
+            a `DetailBranch` (H/4) feature map after the ViT-pyramid
+            stages complete (which bottom out at the ViT's H/16 patch
+            grid) — see `DetailBranch` docstring for why this matters.
     """
 
     def __init__(
@@ -264,6 +302,7 @@ class MambaDecoder(nn.Module):
         decoder_channels: Optional[List[int]] = None,
         d_state: int = 16,
         n_ssm_blocks: int = 2,
+        detail_channels: Optional[int] = None,
     ) -> None:
         super().__init__()
         if decoder_channels is None:
@@ -291,15 +330,40 @@ class MambaDecoder(nn.Module):
                 MambaDecoderBlock(in_ch, skip_ch, out_ch, d_state, n_ssm_blocks)
             )
 
-    def forward(self, encoder_features: List[torch.Tensor]) -> torch.Tensor:
+        self.detail_stage: Optional[nn.Module] = None
+        self.out_channels = decoder_channels[n_stages]
+        if detail_channels is not None:
+            # Plain conv fuse, not another MambaDecoderBlock: the SSM scan
+            # here is a sequential Python for-loop over every token
+            # (SSMBlock._ssm_scan), and this stage runs at H/4 (e.g. 4096
+            # tokens for a 256px tile) vs. ~256 at the ViT's coarsest
+            # useful scale — 16x more sequential steps for a stage whose
+            # job (injecting local fine-grained texture) doesn't need
+            # long-range sequence modeling. A conv fuse gets the real
+            # fine-resolution signal in at negligible extra cost.
+            self.detail_stage = nn.Sequential(
+                nn.Conv2d(self.out_channels + detail_channels, self.out_channels,
+                          3, padding=1, bias=False),
+                nn.BatchNorm2d(self.out_channels),
+                nn.ReLU(inplace=True),
+            )
+
+    def forward(
+        self,
+        encoder_features: List[torch.Tensor],
+        detail_feat: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Decode multi-scale encoder features.
 
         Args:
             encoder_features: List of feature maps from finest to coarsest,
                 e.g., [feat_1/4, feat_1/8, feat_1/16, feat_1/32].
+            detail_feat: Optional H/4 feature map from `DetailBranch`,
+                fused as one final stage after the ViT-pyramid stages.
 
         Returns:
-            Decoded features at the finest encoder scale.
+            Decoded features at the finest available scale (H/4 if
+            `detail_feat` is given, otherwise the ViT's H/16 patch grid).
         """
         x = self.bottleneck(encoder_features[-1])
 
@@ -308,5 +372,10 @@ class MambaDecoder(nn.Module):
             skip_idx = -(i + 2)
             skip = encoder_features[skip_idx] if abs(skip_idx) <= len(encoder_features) else None
             x = stage(x, skip)
+
+        if self.detail_stage is not None and detail_feat is not None:
+            x = F.interpolate(x, size=detail_feat.shape[-2:], mode="bilinear", align_corners=False)
+            x = torch.cat([x, detail_feat], dim=1)
+            x = self.detail_stage(x)
 
         return x

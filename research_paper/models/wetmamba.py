@@ -32,7 +32,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from research_paper.models.dag_module import DepressionAwareGating
-from research_paper.models.mamba_decoder import MambaDecoder
+from research_paper.models.mamba_decoder import DetailBranch, MambaDecoder
 from research_paper.models.temporal_ssm import TemporalSSMFusion
 
 
@@ -239,11 +239,14 @@ class PrithviEncoder(nn.Module):
 
         if self._use_lora:
             self._apply_lora()
-
-        if self._use_pretrained:
-            for name, param in self.prithvi.named_parameters():
-                if "lora" not in name:
-                    param.requires_grad = False
+            if self._use_pretrained:
+                # LoRA path: freeze everything except the LoRA adapters.
+                for name, param in self.prithvi.named_parameters():
+                    if "lora" not in name:
+                        param.requires_grad = False
+        # else (use_lora=False): no adapters are added and no freeze loop
+        # runs, so every Prithvi param stays trainable — genuine full
+        # fine-tuning, not a frozen no-op encoder.
 
         self._prithvi_loaded = True
 
@@ -384,6 +387,11 @@ class WetMamba(nn.Module):
         d_state: SSM state dimension. Defaults to 16.
         allow_proxy: If True, fall back to CNN proxy when Prithvi
             weights unavailable. Set False for benchmark runs to fail loudly.
+        use_detail_branch: Fuse a CNN `DetailBranch` (H/4) feature map as a
+            final decoder stage. Without it, the decoder's finest scale is
+            the ViT's H/16 patch grid, and the segmentation head's output
+            gets a single blind 16x bilinear upsample to full resolution —
+            see `DetailBranch` docstring. Defaults to True.
     """
 
     def __init__(
@@ -402,11 +410,14 @@ class WetMamba(nn.Module):
         d_state: int = 16,
         allow_proxy: bool = True,
         img_size: int = 256,
+        use_detail_branch: bool = True,
+        detail_channels: int = 32,
     ) -> None:
         super().__init__()
         self.num_classes = num_classes
         self.use_dag = use_dag
         self.use_temporal = use_temporal
+        self.use_detail_branch = use_detail_branch
 
         enc_ch = encoder_channels or PrithviEncoder.DEFAULT_CHANNELS
         dec_ch = decoder_channels or [256, 128, 64, 32]
@@ -430,11 +441,15 @@ class WetMamba(nn.Module):
                 for ch in enc_ch
             ])
 
+        if self.use_detail_branch:
+            self.detail_branch = DetailBranch(input_channels, detail_channels)
+
         # Mamba decoder
         self.decoder = MambaDecoder(
             encoder_channels=enc_ch,
             decoder_channels=dec_ch,
             d_state=d_state,
+            detail_channels=detail_channels if use_detail_branch else None,
         )
 
         # Depression-Aware Gating on decoder output
@@ -492,8 +507,12 @@ class WetMamba(nn.Module):
             # Single epoch: use features directly
             fused_features = all_epoch_features[0]
 
+        # Real fine-resolution features for the decoder's finest stage
+        # (bypasses the ViT's H/16 patch-grid ceiling — see DetailBranch docstring)
+        detail_feat = self.detail_branch(epoch_inputs[0]) if self.use_detail_branch else None
+
         # Decode
-        decoded = self.decoder(fused_features)
+        decoded = self.decoder(fused_features, detail_feat=detail_feat)
 
         # Depression-Aware Gating
         if self.use_dag and depression_depth is not None:

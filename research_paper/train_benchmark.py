@@ -66,6 +66,7 @@ ABLATION_VARIANTS = {
     "no_temporal": {"use_temporal": False},
     "no_pretrained": {"use_pretrained": False},
     "no_lora": {"use_lora": False},
+    "no_detail_branch": {"use_detail_branch": False},
 }
 
 
@@ -557,8 +558,19 @@ def train(config: TrainConfig) -> Dict[str, Any]:
 
     # Build model with optional ablation overrides
     model_kwargs: Dict[str, Any] = {}
-    if config.ablation and config.ablation in ABLATION_VARIANTS:
-        model_kwargs.update(ABLATION_VARIANTS[config.ablation])
+    if config.ablation:
+        if config.ablation in ABLATION_VARIANTS:
+            model_kwargs.update(ABLATION_VARIANTS[config.ablation])
+        else:
+            # An unrecognized ablation name silently trains the default
+            # architecture under a different run_id/folder — previously
+            # happened to "no_mamba" (no matching ABLATION_VARIANTS entry
+            # was ever implemented) and wasted a full GPU run for zero
+            # ablation signal. Fail loudly instead.
+            raise ValueError(
+                f"Unknown ablation {config.ablation!r} — not in ABLATION_VARIANTS "
+                f"({sorted(ABLATION_VARIANTS)}). Add it there or fix the typo."
+            )
 
     if config.model_name == "wetmamba":
         model_kwargs.setdefault("lora_rank", config.lora_rank)

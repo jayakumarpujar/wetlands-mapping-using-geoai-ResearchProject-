@@ -208,14 +208,34 @@ boundary delineation for small wetlands. Same ResNet-50 encoder.
 - **Encoder**: Prithvi-EO-2.0-300M geospatial foundation model (ViT), LoRA-fine-tuned
   (rank 8), multi-scale features at layers [3, 6, 9, 12].
 - **Decoder**: Mamba selective state-space (SSM) blocks — O(n) bi-directional scan.
+- **Detail branch**: a lightweight CNN stem (2× stride-2 conv-BN-ReLU) run directly on the
+  raw input in parallel with the ViT, producing a real H/4 feature map that gets conv-fused
+  into the decoder as one final stage (`models/mamba_decoder.py::DetailBranch`). Without
+  it, the decoder's finest scale is capped at the ViT's H/16 patch grid (16×16 for a 256px
+  tile, i.e. one prediction per 16m of ground at 1m input resolution), and the segmentation
+  head's output gets one blind 16× bilinear upsample to full resolution with zero learned
+  refinement — a severe handicap for a task specifically about resolving fine wetland
+  boundaries. The detail branch cuts that blind upsample to 4×. Toggle: `use_detail_branch`
+  (ablation: `no_detail_branch`).
 - **Depression-Aware Gating (DAG)**: a soft, learnable gate driven by LiDAR depression
   depth — operationalizes Wu 2019's depression prior *inside* the network.
+- **Encoder fine-tuning**: default is LoRA (rank 8/16) with the rest of the ViT frozen.
+  `use_lora=False` (ablation `no_lora`, sweep run `wetmamba_full_finetune`) now genuinely
+  unfreezes the entire Prithvi encoder for full fine-tuning — previously this flag left the
+  encoder **fully frozen with zero trainable parameters** (the freeze loop ran even when no
+  LoRA adapters existed to protect), the opposite of what it was documented to do. Fixed
+  2026-07-27, see Decision Log.
 - Additional baselines isolate each idea: Prithvi-linear (FM, no Mamba), UNetMamba
   (Mamba, no FM), SegFormer, Swin-UNet.
 - *Temporal SSM fusion* was part of the original design (per-scale fusion of the 2015/2017
   epochs) but is **not part of the claimed contribution**: training tiles are single-epoch
   9-band composites, so the fusion module never executes regardless of `use_temporal`
   (see §8.5c). Revisit only if true multi-epoch tiles are exported in future work.
+- *`no_mamba` ablation* (ViT decoder instead of Mamba) was never actually implemented —
+  there was no matching `ABLATION_VARIANTS` entry, so it silently trained an identical copy
+  of `wetmamba_full` under a different run_id. Dropped from the active sweep grid until a
+  real alternative decoder exists (`train_benchmark.py` now raises on any unrecognized
+  ablation name instead of silently no-op'ing, to catch this class of bug immediately).
 
 **Loss**: `unified_focal` — λ=0.5 blend of focal cross-entropy + focal Tversky
 (γ=0.75, δ=0.6), functionally similar to a CE+Dice combo but tuned for severe imbalance.
@@ -385,6 +405,9 @@ Remaining paper tasks (manual execution):
 | 2026-07-23 | Identity-init input adapter | The 9→6 band `input_adapter` Conv2d feeding the frozen Prithvi patch embed was randomly initialized, discarding the pretrained spectral prior at init. Now identity-maps NAIP R/G/B/NIR into Prithvi's Blue/Green/Red/NIR slots, near-zero elsewhere |
 | 2026-07-23 | Real LR warmup + early stopping | Training logs showed lr decayed to ~1.86e-6 by epoch 32/50 (cosine `T_max` consumed most of the run) while val mIoU plateaued from ~epoch 13 onward — wasting ~40% of the 13h/run walltime. Added `LinearLR→CosineAnnealingLR` via `SequentialLR` for a real warmup, and early stopping (patience 10 epochs, min_delta 0.002 on val mIoU) so runs stop once they plateau |
 | 2026-07-23 | Per-run SLURM array for WetMamba sweep | 5 runs (full + 4 ablations) at ~13h/run did not fit one 48h job; `wetmamba_no_mamba` was killed mid-epoch and `wetmamba_no_pretrained` never started. `wetmamba_sweep.sh` is now a `--array=0-4` job, one run per task, plus `run_experiment_sweep.py --run-id` to select a single run and merge (not overwrite) `sweep_summary.json` across parallel/partial runs |
+| 2026-07-27 | Add DetailBranch — real H/4 decoder features | Prithvi's patch_size=16 caps the ViT's finest feature map at H/16 (16×16 for a 256px tile); the decoder's own docstring claimed a H/4-H/32 CNN-style pyramid but actually only ever reached H/16, then `WetMamba.forward` did one blind 16× bilinear upsample straight to full resolution with zero learned refinement — a severe handicap for fine wetland-boundary segmentation, the paper's whole premise. Added `DetailBranch` (`mamba_decoder.py`): a 2-layer stride-2 CNN stem on the raw input, conv-fused into the decoder as one more stage, cutting the blind upsample to 4×. New ablation `no_detail_branch`. The fuse itself is a plain conv block, not another `MambaDecoderBlock` — the SSM scan is a sequential Python for-loop over every token, and this stage runs at H/4 (4096 tokens for 256px) vs. ~256 at the ViT's coarsest useful scale; a full SSM block there would be a real per-step training-time regression for no modeling benefit (local texture fusion doesn't need long-range sequence modeling) |
+| 2026-07-27 | Fix `no_lora` — was fully-frozen, not fully-fine-tuned | `PrithviEncoder._init_prithvi`'s freeze loop (`if "lora" not in name: param.requires_grad=False`) ran unconditionally whenever `use_pretrained=True`, regardless of `use_lora`. With `use_lora=False`, no LoRA params exist at all, so the loop froze *every* encoder parameter — the opposite of the docstring's claim ("no_lora — WetMamba with full fine-tuning"). Now the freeze loop only runs inside the `use_lora=True` branch, so `use_lora=False` leaves the entire encoder trainable as intended. This is the sweep's new `wetmamba_full_finetune` run and the top candidate for closing the gap to DeepLabV3+ (0.634 mIoU) given the large domain gap between Prithvi's 30m HLS pretraining and 1m NAIP |
+| 2026-07-27 | Drop `no_mamba` from the active sweep; fail loudly on unknown ablations | `no_mamba` had no matching `ABLATION_VARIANTS` entry and no alternative decoder implementation, so it silently trained an identical copy of `wetmamba_full` — a wasted GPU run with zero ablation signal (only found because `wetmamba_no_temporal` is *also* a no-op per the entry above, prompting a full audit of the ablation grid). `train_benchmark.py` now raises `ValueError` on any `config.ablation` not present in `ABLATION_VARIANTS` instead of silently doing nothing. Sweep grid replaces `no_temporal`/`no_mamba` with `no_detail_branch` and `wetmamba_full_finetune` — both real, currently-open questions |
 | 2026-06-24 | South Dakota as future work | Plan a 2nd-state example (ND↔SD transfer + combined ND+SD) to strengthen the generalization claim; same biome and pipeline apply (§8.7) |
 
 ---

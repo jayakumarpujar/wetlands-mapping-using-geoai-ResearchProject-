@@ -49,6 +49,18 @@ ARCHITECTURES = [
 
 # Phase 2: WetMamba — best loss config + 4 ablations (5 runs)
 # Ablations prove each component's contribution for the paper.
+#
+# NOTE (2026-07-27): `no_temporal` and `no_mamba` were dropped from this grid.
+# `no_temporal` is a no-op — temporal fusion never executes on the current
+# single-epoch 9-band tiles regardless of the flag (see wetland_research.md
+# Sec 4.4/8.5c). `no_mamba` was ALSO a no-op: there is no "no_mamba" entry in
+# ABLATION_VARIANTS (train_benchmark.py) and no alternative decoder is
+# implemented, so it silently trained an identical copy of wetmamba_full
+# under a different run_id. Both wasted a full GPU run for zero ablation
+# signal. Replaced with two runs that test real, currently-open questions:
+# the new DetailBranch fix (mamba_decoder.py) and genuine full fine-tuning
+# of the Prithvi encoder (the no_lora ablation, now actually correct — see
+# PrithviEncoder._init_prithvi).
 WETMAMBA_BEST_LOSS = {
     "loss_function": "unified_focal",
     "use_class_weights": True,
@@ -58,7 +70,7 @@ WETMAMBA_RUNS = [
     {
         "run_id": "wetmamba_full",
         "ablation": None,
-        "description": "WetMamba full: Prithvi + Mamba + DAG + TemporalSSM",
+        "description": "WetMamba full: Prithvi + Mamba + DAG + DetailBranch",
         **WETMAMBA_BEST_LOSS,
     },
     {
@@ -68,21 +80,21 @@ WETMAMBA_RUNS = [
         **WETMAMBA_BEST_LOSS,
     },
     {
-        "run_id": "wetmamba_no_temporal",
-        "ablation": "no_temporal",
-        "description": "WetMamba ablation: no temporal SSM fusion",
-        **WETMAMBA_BEST_LOSS,
-    },
-    {
-        "run_id": "wetmamba_no_mamba",
-        "ablation": "no_mamba",
-        "description": "WetMamba ablation: ViT decoder instead of Mamba",
+        "run_id": "wetmamba_no_detail_branch",
+        "ablation": "no_detail_branch",
+        "description": "WetMamba ablation: no CNN detail branch (decoder finest scale = ViT H/16 patch grid)",
         **WETMAMBA_BEST_LOSS,
     },
     {
         "run_id": "wetmamba_no_pretrained",
         "ablation": "no_pretrained",
         "description": "WetMamba ablation: random-init encoder (no Prithvi FM)",
+        **WETMAMBA_BEST_LOSS,
+    },
+    {
+        "run_id": "wetmamba_full_finetune",
+        "ablation": "no_lora",
+        "description": "WetMamba variant: full Prithvi encoder fine-tune instead of LoRA",
         **WETMAMBA_BEST_LOSS,
     },
 ]
