@@ -127,7 +127,7 @@ LOSS_CONFIGS = [
 FIXED_HPARAMS = {
     "learning_rate": 1e-4,
     "weight_decay": 1e-4,
-    "num_epochs": 100,
+    "num_epochs": 70,
     "lora_rank": 16,
     "warmup_epochs": 10,
     "batch_size": 32,
